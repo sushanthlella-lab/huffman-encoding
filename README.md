@@ -1,81 +1,118 @@
-cmake_minimum_required(VERSION 3.16)
-project(huffman VERSION 1.0.0 LANGUAGES CXX)
+# Huffman Compressor
 
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
+A from-scratch implementation of Huffman coding in C++17 — lossless file compression and decompression with both classic and canonical modes.
 
-# ---------------------------------------------------------------------------
-# Build type defaults to Release if not specified
-# ---------------------------------------------------------------------------
-if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
-    set(CMAKE_BUILD_TYPE Release CACHE STRING "Build type" FORCE)
-    set_property(CACHE CMAKE_BUILD_TYPE PROPERTY STRINGS "Debug" "Release" "RelWithDebInfo")
-endif()
+Built as a systems programming portfolio project. No external dependencies; only the C++ standard library.
 
-# ---------------------------------------------------------------------------
-# Compiler warnings
-# ---------------------------------------------------------------------------
-add_compile_options(
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wall>
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wextra>
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wpedantic>
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wshadow>
-    $<$<CXX_COMPILER_ID:GNU,Clang>:-Wconversion>
-    $<$<CXX_COMPILER_ID:MSVC>:/W4>
-)
+---
 
-# ---------------------------------------------------------------------------
-# Main executable
-# ---------------------------------------------------------------------------
-add_executable(huffman src/huffman.cpp)
+## How it works
 
-target_compile_options(huffman PRIVATE
-    $<$<AND:$<CXX_COMPILER_ID:GNU,Clang>,$<CONFIG:Release>>:-O2>
-    $<$<AND:$<CXX_COMPILER_ID:GNU,Clang>,$<CONFIG:Debug>>:-g -fsanitize=address,undefined>
-    $<$<AND:$<CXX_COMPILER_ID:GNU,Clang>,$<CONFIG:RelWithDebInfo>>:-O2 -g>
-)
+1. **Frequency count** — scan the input and count occurrences of each byte value (0–255)
+2. **Tree construction** — build a binary min-heap, repeatedly merge the two lowest-frequency nodes (greedy, provably optimal among prefix codes)
+3. **Code generation** — walk the tree; frequent bytes get shorter bit strings
+4. **Encode** — replace each byte with its code, pack bits into bytes, write with a compact header
+5. **Decode** — rebuild the same tree from the header, walk it bit-by-bit to recover the original
 
-target_link_options(huffman PRIVATE
-    $<$<AND:$<CXX_COMPILER_ID:GNU,Clang>,$<CONFIG:Debug>>:-fsanitize=address,undefined>
-)
+Deterministic tie-breaking (insertion order + sequence IDs) ensures the compress and decompress runs always produce the same tree shape, even when byte frequencies collide.
 
-target_link_libraries(huffman PRIVATE m)
+### Canonical mode (`--canonical`)
 
-# ---------------------------------------------------------------------------
-# Install target (optional: `cmake --install build/`)
-# ---------------------------------------------------------------------------
-install(TARGETS huffman RUNTIME DESTINATION bin)
+Inspired by gzip/DEFLATE and JPEG. Instead of storing frequencies in the header, only one byte per symbol (its code *length*) is stored. The decoder reconstructs the exact same codes from lengths alone using a fixed sorting rule, shrinking the header significantly for files with many distinct byte values.
 
-# ---------------------------------------------------------------------------
-# CTest round-trip smoke test
-# ---------------------------------------------------------------------------
-enable_testing()
+---
 
-add_test(
-    NAME roundtrip_classic
-    COMMAND ${CMAKE_COMMAND}
-        -DHUFFMAN=$<TARGET_FILE:huffman>
-        -DINPUT=${CMAKE_SOURCE_DIR}/tests/sample.txt
-        -P ${CMAKE_SOURCE_DIR}/cmake/RoundTripTest.cmake
-)
+## Complexity
 
-add_test(
-    NAME roundtrip_canonical
-    COMMAND ${CMAKE_COMMAND}
-        -DHUFFMAN=$<TARGET_FILE:huffman>
-        -DINPUT=${CMAKE_SOURCE_DIR}/tests/sample.txt
-        -DCANONICAL=1
-        -P ${CMAKE_SOURCE_DIR}/cmake/RoundTripTest.cmake
-)
+| Phase            | Time           | Space    |
+|------------------|----------------|----------|
+| Frequency count  | O(n)           | O(k)     |
+| Tree build       | O(k log k)     | O(k)     |
+| Code generation  | O(k)           | O(k)     |
+| Encode           | O(n)           | O(n)     |
+| Decode           | O(n)           | O(n)     |
+| **Overall**      | **O(n + k log k)** | **O(n + k)** |
 
-set_tests_properties(roundtrip_classic roundtrip_canonical
-    PROPERTIES TIMEOUT 30
-)
+`n` = input size in bytes, `k` = distinct byte values (≤ 256)
 
-# ---------------------------------------------------------------------------
-# Summary
-# ---------------------------------------------------------------------------
-message(STATUS "Build type : ${CMAKE_BUILD_TYPE}")
-message(STATUS "C++ std    : C++${CMAKE_CXX_STANDARD}")
-message(STATUS "Compiler   : ${CMAKE_CXX_COMPILER_ID} ${CMAKE_CXX_COMPILER_VERSION}")
+---
+
+## Build
+
+**Requirements:** CMake ≥ 3.16, a C++17-capable compiler (GCC ≥ 9, Clang ≥ 10, MSVC 2019+)
+
+```bash
+git clone https://github.com/raithu/huffman.git
+cd huffman
+
+cmake -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+```
+
+Debug build (enables AddressSanitizer + UBSan):
+
+```bash
+cmake -B build -DCMAKE_BUILD_TYPE=Debug
+cmake --build build
+```
+
+---
+
+## Usage
+
+```bash
+# Compress
+./build/huffman compress   input.txt output.huff
+./build/huffman compress   input.txt output.huff --canonical
+
+# Decompress
+./build/huffman decompress output.huff decoded.txt
+
+# Round-trip self-test (compress -> decompress -> diff, no temp files left behind)
+./build/huffman verify     input.txt
+./build/huffman verify     input.txt --canonical
+
+# Entropy and code table (no file written)
+./build/huffman stats      input.txt
+```
+
+### Example output (`stats` mode)
+
+```
+File: input.txt (45412 bytes, 74 distinct byte values)
+
+Shannon entropy    : 4.8821 bits/byte
+Avg Huffman length : 4.9104 bits/byte
+Coding efficiency  : 99.42% of entropy bound
+
+Code table (byte : freq : code, sorted by code length):
+  ' '   freq=5842   code=000 (3 bits)
+  'e'   freq=5217   code=001 (3 bits)
+  't'   freq=3981   code=010 (3 bits)
+  ...
+```
+
+---
+
+## File format
+
+```
+[uint32]  magic "HUFK"
+[uint8]   flags (bit 0 = canonical mode)
+[uint32]  FNV-based checksum of original data
+[uint32]  number of distinct byte values
+  classic:    per symbol → [uint8 byte][uint32 frequency]
+  canonical:  per symbol → [uint8 byte][uint8 code length]
+[uint32]  number of bits in the encoded stream
+[bytes]   packed compressed bits (last byte zero-padded)
+```
+
+---
+
+## Tests
+
+CTest round-trip tests run automatically after building:
+
+```bash
+cd build && ctest --output-on-failure
+```
